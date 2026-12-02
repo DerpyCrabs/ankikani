@@ -234,6 +234,8 @@ export function foldAnswer(value: string, german = false): string {
       .replace(/ö/gu, 'oe')
       .replace(/ü/gu, 'ue')
       .replace(/ß/gu, 'ss')
+      .normalize('NFD')
+      .replace(/\p{M}/gu, '')
   }
 
   return folded

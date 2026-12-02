@@ -459,12 +459,13 @@ describe('application integration', () => {
     )
     mocks.reviews.mockResolvedValue({
       deckName: 'German',
-      cards: [reviewCard],
+      cards: [],
     })
     mocks.cards.mockResolvedValue([reviewCard])
-    window.history.replaceState({}, '', '/reviews')
+    mocks.dashboard.mockResolvedValue({ ...dashboard, reviewsDue: 0 })
 
     renderApp()
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume reviews' }))
     const input = await screen.findByRole('textbox')
     fireEvent.input(input, {
       target: { value: reviewCard.canonicalAnswer },
@@ -530,6 +531,22 @@ describe('application integration', () => {
     await waitFor(() => expect(mocks.answer).toHaveBeenCalledWith(card.cardId, correct ? 3 : 1, expect.any(String)))
   })
 
+  it('keeps the last missed review in the session until correct and records Again once', async () => {
+    mocks.reviews.mockResolvedValue({ deckName: 'German', cards: [reviewCard] })
+    renderApp()
+    fireEvent.click(await screen.findByRole('button', { name: 'Start reviews' }))
+    for (const value of ['wrong', 'still wrong', reviewCard.canonicalAnswer]) {
+      const input = await screen.findByRole('textbox')
+      fireEvent.input(input, { target: { value } })
+      fireEvent.click(await screen.findByRole('button', { name: 'Check answer' }))
+      fireEvent.click(await screen.findByRole('button', { name: 'Continue' }))
+      if (value !== reviewCard.canonicalAnswer) await screen.findByRole('button', { name: 'Check answer' })
+    }
+    await screen.findByRole('heading', { name: '1 review done' })
+    expect(mocks.answer).toHaveBeenCalledOnce()
+    expect(mocks.answer).toHaveBeenCalledWith(reviewCard.cardId, 1, expect.any(String))
+  })
+
   it('focuses the dashboard return button after the last review', async () => {
     mocks.reviews.mockResolvedValue({ deckName: 'German', cards: [reviewCard] })
     renderApp()
@@ -545,6 +562,36 @@ describe('application integration', () => {
     expect(action.hasAttribute('data-auto-focused')).toBe(false)
     fireEvent.click(action)
     await screen.findByRole('button', { name: 'Start reviews' })
+  })
+
+  it('starts the next completed review session with the fresh server queue', async () => {
+    mocks.reviews.mockResolvedValueOnce({ deckName: 'German', cards: [reviewCard] })
+    mocks.reviews.mockResolvedValue({ deckName: 'German', cards: [{ ...reviewCard, cardId: 42, prompt: 'Newly due' }] })
+    renderApp()
+    fireEvent.click(await screen.findByRole('button', { name: 'Start reviews' }))
+    fireEvent.input(await screen.findByRole('textbox'), { target: { value: reviewCard.canonicalAnswer } })
+    fireEvent.click(screen.getByRole('button', { name: 'Check answer' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Return to dashboard' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Start reviews' }))
+    await screen.findByRole('heading', { name: 'Newly due' })
+  })
+
+  it.each(['', '   '])('keeps an unanswered first review open on submit (%j)', async value => {
+    mocks.reviews.mockResolvedValue({ deckName: 'German', cards: [reviewCard] })
+    renderApp()
+    fireEvent.click(await screen.findByRole('button', { name: 'Start reviews' }))
+    const input = await screen.findByRole('textbox') as HTMLInputElement
+    fireEvent.input(input, { target: { value } })
+    fireEvent.submit(input.form!)
+    fireEvent.submit(input.form!)
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull()
+    expect(mocks.answer).not.toHaveBeenCalled()
+    expect(input.readOnly).toBe(false)
+    fireEvent.input(input, { target: { value: reviewCard.canonicalAnswer } })
+    fireEvent.click(screen.getByRole('button', { name: 'Check answer' }))
+    await screen.findByRole('button', { name: 'Continue' })
+    expect(mocks.answer).toHaveBeenCalledWith(reviewCard.cardId, 3, expect.any(String))
   })
 
   it('continues with Again without a separate correction check', async () => {

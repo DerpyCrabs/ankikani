@@ -14,6 +14,7 @@ import { scheduledCards } from '../lib/resources'
 import type { DashboardData, ForecastDay, StudyConfig } from '../lib/domain'
 
 type DashboardProps = {
+  remainingSavedReviews: number
   cache: QueryCache
   data: DashboardData | undefined
   loading: boolean
@@ -69,13 +70,13 @@ export const Dashboard = component(
             />
             <ActionCard
               kind="review"
-              count={data.reviewsDue}
+              count={props.remainingSavedReviews || data.reviewsDue}
               title="Reviews"
               hint={data.nextReviewAt
                 ? `${data.reviewsDue ? 'More reviews' : 'Next review'} · ${scheduleTime(data.nextReviewAt)}`
                 : data.firstLesson ? 'Reviews begin after your first lesson.' : undefined}
-              action="Start reviews"
-              disabled={data.reviewsDue === 0}
+              action={props.remainingSavedReviews ? "Resume reviews" : "Start reviews"}
+              disabled={!props.remainingSavedReviews && data.reviewsDue === 0}
               onClick={props.onReviews}
             />
             <ForecastCard

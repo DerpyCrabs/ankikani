@@ -73,6 +73,14 @@ describe('German answer parsing', () => {
     expect(foldAnswer('FÜR', true)).toBe('fuer')
   })
 
+  it('accepts a German loanword without its accent and preserves the displayed spelling', () => {
+    expect(checkAnswer('das Cafe', 'das Café', 'german')).toMatchObject({
+      correct: true, canonicalAnswer: 'das Café',
+    })
+    expect(checkAnswer('das Cafee', 'das Café', 'german').correct).toBe(false)
+    expect(checkAnswer('der Kase', 'der Käse', 'german').correct).toBe(false)
+  })
+
   it('decodes HTML entities before matching', () => {
     expect(checkAnswer('der Kaese', 'der K&auml;se', 'german').correct).toBe(
       true,

@@ -14,7 +14,7 @@ import {
   view,
   type JSX,
 } from 'effectweb'
-import { type QueryCache, querySource } from '@effectweb/query'
+import { type QueryCache, queryCache, querySource } from '@effectweb/query'
 import { Effect } from 'effect'
 import { matchesAnswerPart, splitGermanArticle, type GermanGenderArticle } from '../lib/answers'
 import { api } from '../lib/api'
@@ -120,12 +120,12 @@ function initialLesson(props: SessionProps) {
 export const LessonSession = component(
   { init: initialLesson, identity: (props) => props.storageId },
   (owner) => {
+    const cache = owner.own(queryCache({ unused: 'cancel' }))
     const persist = (teachingIndex: number, quizzing: boolean) => {
       localStorage.setItem(owner.read().teachingStorage, JSON.stringify({ teachingIndex, quizzing }))
       owner.patch({ teachingIndex, quizzing })
     }
     return view(({ props, teachingStorage, teachingIndex, quizzing }) => {
-      const cache = props.cache
       const args = { deck: props.deckName, config: props.configuration }
       return observe(querySource(cache, lessonQueue, args), (result) => {
         const lesson = available(result)
@@ -178,31 +178,49 @@ export const LessonSession = component(
   },
 )
 
-export const ReviewSession = view<SessionProps>((props) => {
-  const cache = props.cache
-  const args = { deck: props.deckName, config: props.configuration }
-  return observe(querySource(cache, reviewQueue, args), (result) => {
-    const session = available(result)
-    if (!session)
-      return (
-        <SessionLoading
-          title="Building review queue"
-          onExit={props.onExit}
-          error={resourceError(result)}
-          retry={() => cache.invalidateQuery(reviewQueue, args)}
-        />
-      )
-    if (!session.cards.length)
-      return (
-        <SessionEmpty
-          title="Reviews cleared"
-          copy="Nothing is due in this deck right now."
-          onExit={props.onExit}
-        />
-      )
-    return <StudyRunner {...props} mode="review" cards={session.cards} />
-  })
-})
+function wordCount(cards: StudyCard[]) {
+  return new Set(cards.map(card => card.noteId)).size
+}
+
+export function remainingSavedReviews(storageId: string) {
+  const saved = readStoredStudySession(sessionStorageKey(storageId, 'review'))
+  if (!saved?.cards?.length) return 0
+  if (!saved.index && saved.phase === 'answering' && !saved.input && !saved.inputs?.some(Boolean)
+    && !saved.gradeRequestId && !saved.cards[0].practiceOnly) return 0
+  return wordCount(saved.cards.slice(saved.index))
+}
+
+export const ReviewSession = component(
+  { init: (_props: SessionProps) => ({}), identity: props => props.storageId },
+  owner => {
+    const cache = owner.own(queryCache({ unused: 'cancel' }))
+    return view(({ props }) => {
+      const args = { deck: props.deckName, config: props.configuration }
+      return observe(querySource(cache, reviewQueue, args), (result) => {
+        const session = available(result)
+        if (!session)
+          return (
+            <SessionLoading
+              title="Building review queue"
+              onExit={props.onExit}
+              error={resourceError(result)}
+              retry={() => cache.invalidateQuery(reviewQueue, args)}
+            />
+          )
+        if (!session.cards.length && !remainingSavedReviews(props.storageId))
+          return (
+            <SessionEmpty
+              title="Reviews cleared"
+              copy="Nothing is due in this deck right now."
+              onExit={props.onExit}
+            />
+          )
+        return <StudyRunner {...props} mode="review" cards={session.cards} />
+      })
+    })
+  },
+)
+
 
 function teachKeys(_element: HTMLElement, next: () => () => void) {
   const onKeyDown = (event: KeyboardEvent) => {
@@ -380,7 +398,12 @@ const partsFor = (card: StudyCard): AnswerPart[] =>
       ]
 function initialRunner(props: RunnerProps) {
   const storage = sessionStorageKey(props.storageId, props.mode)
-  const restored = readStoredStudySession(storage)
+  const saved = readStoredStudySession(storage)
+  const untouchedReview = props.mode === 'review' && saved?.index === 0 && saved.phase === 'answering'
+    && !saved.inputs?.some(Boolean) && !saved.input && !saved.gradeRequestId
+  const dueIds = new Set(props.cards.map(card => card.cardId))
+  const outdated = untouchedReview && saved.cards?.some(card => !card.practiceOnly && !dueIds.has(card.cardId))
+  const restored = outdated ? null : saved
   const storedCards = restored?.cards?.length ? restored.cards : null
   const index = restored && restored.index < (storedCards ?? props.cards).length ? restored.index : 0
   return {
@@ -500,6 +523,7 @@ const StudyRunner = component(
       const rating = button?.value
       if (card.selfGrade && rating !== 'again' && rating !== 'good') return
       const correcting = card.selfGrade ? rating === 'again' : state.phase === 'correction'
+      if (!card.selfGrade && !correcting && partsFor(card).some((_, i) => !inputs[i]?.trim())) return
       if (!card.selfGrade && !correcting && !partsFor(card).every((part, i) => matchesAnswerPart(inputs[i] ?? '', part))) {
         patch({ phase: 'correction' })
         owner.run('answer-audio', playAudioSequence(answerAudioFiles(card), promptAudioFiles(card)), 'replace')
@@ -521,7 +545,7 @@ const StudyRunner = component(
                 patch({ saving: false, error: 'Anki rejected the card grade.' })
                 return
               }
-              if (correcting && initial.mode === 'lesson' && !response.stale) {
+              if (correcting && !response.stale) {
                 patch({ sessionCards: [...state.sessionCards, { ...card, practiceOnly: true }] })
               }
               patch({ saving: false })
@@ -553,12 +577,14 @@ const StudyRunner = component(
           return (
             <SessionComplete
               mode={props.mode}
-              count={sessionCards.length}
+              count={props.mode === 'review' ? wordCount(sessionCards) : sessionCards.length}
               onExit={props.onComplete ?? props.onExit}
             />
           )
         const choices = selectableChoices(card)
-        const progress = index + 1
+        const review = props.mode === 'review'
+        const total = review ? wordCount(sessionCards) : sessionCards.length
+        const progress = review ? total - wordCount(sessionCards.slice(index)) + 1 : index + 1
         const promptAudio = promptAudioFiles(card)
         const answerAudio = answerAudioFiles(card)
         const revealed = phase === 'revealed' || phase === 'correction' || phase === 'feedback'
@@ -567,7 +593,7 @@ const StudyRunner = component(
         return (
           <StudyShell
             progress={progress}
-            total={sessionCards.length}
+            total={total}
             showCount
             audioAvailable={shortcutAudio.length > 0}
             announcement={
@@ -583,7 +609,7 @@ const StudyRunner = component(
                         ? result === 'correct'
                           ? 'Answer accepted.'
                           : 'Answer saved as Again.'
-                        : `Card ${progress} of ${sessionCards.length}.`
+                        : `Card ${progress} of ${total}.`
             }
           >
             <AudioShortcut filenames={shortcutAudio} fallbackFilenames={shortcutFallbackAudio} />
@@ -671,6 +697,7 @@ const StudyRunner = component(
                                 ? domBinding(`${card.cardId}:${phase}:${index}`, focusControl)
                                 : undefined
                             }
+                            required
                             aria-label={part.label}
                             class={`h-12 w-full rounded-xl border bg-white px-4 text-center text-lg font-bold shadow-sm outline-none transition ${
                               phase === 'correction'
@@ -726,7 +753,7 @@ const StudyRunner = component(
                     {phase === 'revealed' ? <div class="grid grid-cols-2 gap-3">
                       <button class="button-quiet" value="again" disabled={saving || Boolean(gradeRequestId && result === 'correct')}>Again</button>
                       <button class="button-soft-primary" value="good" disabled={saving || Boolean(gradeRequestId && result === 'incorrect')}>Good</button>
-                    </div> : choices.length && !revealed ? null : <button use={choices.length && revealed ? domBinding(phase, focusControl) : undefined} class="button-soft-primary w-full" disabled={saving}>
+                    </div> : choices.length && !revealed ? null : <button use={choices.length && revealed ? domBinding(phase, focusControl) : undefined} class="button-soft-primary w-full" disabled={saving || (!card.selfGrade && !revealed && partsFor(card).some((_, i) => !inputs[i]?.trim()))}>
                       {saving ? (
                         <>
                           <LoaderCircle class="size-4 animate-spin" />

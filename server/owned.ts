@@ -126,9 +126,9 @@ function ankiCard(row: CardRow): AnkiCardInfo {
 }
 
 function rowsForDeck(deckName: string, suffix = '', params: unknown[] = [], store = db()) {
-  const prefix = `${deckName}::%`
+  const prefix = `${deckName}::`
   return store.query(`SELECT c.*, n.model_name, n.fields_json FROM cards c JOIN notes n ON n.id=c.note_id
-    WHERE (c.deck_name=? OR c.deck_name LIKE ?) ${suffix}`).all(...([deckName, prefix, ...params] as never[])) as CardRow[]
+    WHERE (c.deck_name=? OR instr(c.deck_name, ?)=1) ${suffix}`).all(...([deckName, prefix, ...params] as never[])) as CardRow[]
 }
 
 function mapped(deckName: string, config: StudyConfig, rows = rowsForDeck(deckName)) {
@@ -165,17 +165,17 @@ export function ownedHealth() {
 export function listOwnedDecks(): DeckSummary[] {
   return (db().query('SELECT id, name FROM decks ORDER BY name').all() as Array<{id:number;name:string}>).map((deck) => {
     const names = db().query(`SELECT DISTINCT n.model_name name FROM cards c JOIN notes n ON n.id=c.note_id
-      WHERE c.deck_name=? OR c.deck_name LIKE ?`).all(deck.name, `${deck.name}::%`) as Array<{name:string}>
+      WHERE c.deck_name=? OR instr(c.deck_name, ?)=1`).all(deck.name, `${deck.name}::`) as Array<{name:string}>
     const config = names.length ? getOwnedDeckProfile(deck.name).suggestedConfig : null
     let supported = false
     if (config?.models.some(model => model.enabled)) {
       const batchSize = 64
       const query = db().query<CardRow, [string,string,number]>(`SELECT c.*, n.model_name, n.fields_json
-        FROM cards c JOIN notes n ON n.id=c.note_id WHERE (c.deck_name=? OR c.deck_name LIKE ?) AND c.id>?
+        FROM cards c JOIN notes n ON n.id=c.note_id WHERE (c.deck_name=? OR instr(c.deck_name, ?)=1) AND c.id>?
         ORDER BY c.id LIMIT ${batchSize}`)
       let afterId = Number.MIN_SAFE_INTEGER
       while (!supported) {
-        const batch = query.all(deck.name, `${deck.name}::%`, afterId)
+        const batch = query.all(deck.name, `${deck.name}::`, afterId)
         supported = batch.some(row => adaptCard(ankiCard(row),config))
         if (batch.length < batchSize) break
         afterId = batch[batch.length - 1].id
@@ -183,14 +183,14 @@ export function listOwnedDecks(): DeckSummary[] {
     }
     const progress = db().query(`SELECT count(DISTINCT note_id) AS total,
       count(DISTINCT CASE WHEN reps>0 OR type>0 THEN note_id END) AS started
-      FROM cards WHERE deck_name=? OR deck_name LIKE ?`).get(deck.name, `${deck.name}::%`) as {started:number; total:number}
+      FROM cards WHERE deck_name=? OR instr(deck_name, ?)=1`).get(deck.name, `${deck.name}::`) as {started:number; total:number}
     return { id: deck.id, name: deck.name, progress, supported, modelNames: names.map((item) => item.name) }
   })
 }
 
 export function getOwnedDeckProfile(deckName: string, store = db()): DeckProfile {
   const models = store.query(`SELECT DISTINCT m.* FROM models m JOIN notes n ON n.model_name=m.name
-    JOIN cards c ON c.note_id=n.id WHERE c.deck_name=? OR c.deck_name LIKE ?`).all(deckName, `${deckName}::%`) as Array<{name:string;fields_json:string;templates_json:string}>
+    JOIN cards c ON c.note_id=n.id WHERE c.deck_name=? OR instr(c.deck_name, ?)=1`).all(deckName, `${deckName}::`) as Array<{name:string;fields_json:string;templates_json:string}>
   const fieldsByModel: Record<string,string[]> = {}
   const templatesByModel: DeckProfile['templatesByModel'] = {}
   const samplesByModel: Record<string,AnkiCardInfo[]> = {}
@@ -203,7 +203,7 @@ export function getOwnedDeckProfile(deckName: string, store = db()): DeckProfile
     modelName: model.name, fields: fieldsByModel[model.name], templates: templatesByModel[model.name],
     templateCount: Object.keys(templatesByModel[model.name]).length, samples: samplesByModel[model.name],
     noteCount: Number((store.query(`SELECT COUNT(DISTINCT n.id) count FROM notes n JOIN cards c ON c.note_id=n.id
-      WHERE n.model_name=? AND (c.deck_name=? OR c.deck_name LIKE ?)`).get(model.name,deckName,`${deckName}::%`) as {count:number}).count),
+      WHERE n.model_name=? AND (c.deck_name=? OR instr(c.deck_name, ?)=1)`).get(model.name,deckName,`${deckName}::`) as {count:number}).count),
   })))
   return { deckName, modelNames: models.map((model) => model.name), fieldsByModel, templatesByModel,
     samplesByModel, suggestedMapping: null, suggestedConfig: detected.config, compatibility: detected.compatibility }
@@ -223,21 +223,38 @@ export function countImportableCards(store: Database) {
   return count
 }
 
+const HOUR_MS = 3_600_000
+
+function reviewRelease(row: CardRow) {
+  return Math.ceil(Math.max(row.due_at, row.buried_until ?? 0) / HOUR_MS) * HOUR_MS
+}
+
 function dueRows(deckName: string, kind: 'review' | 'learning' | 'new', limit: number, ranked = false) {
   const now = Date.now()
   const clause = (kind === 'new' ? 'c.queue=0' : kind === 'learning'
     ? 'c.queue IN (1,3) AND c.due_at<=?' : 'c.queue=2 AND c.due_at<=?'
-    ) + ' AND (c.buried_until IS NULL OR c.buried_until<=unixepoch()*1000)'
-  const args = kind === 'new' ? [deckName, `${deckName}::%`, limit] : [deckName, `${deckName}::%`, now, limit]
+    ) + ' AND (c.buried_until IS NULL OR c.buried_until<=?)'
+  const cutoff = Math.floor(now / HOUR_MS) * HOUR_MS
+  const args = kind === 'new' ? [deckName, `${deckName}::`, now, limit] : [deckName, `${deckName}::`, cutoff, cutoff, limit]
   const review = kind === 'review' && ranked
   const scores = review ? `LEFT JOIN instant_scores s ON s.card_id=c.id AND s.day=?
     AND s.review_id=(SELECT MAX(id) FROM revlog WHERE card_id=c.id AND ease BETWEEN 1 AND 4)` : ''
-  const order = review ? 's.recall IS NULL, s.recall,' : ''
   if (review) args.unshift(dayKey(new Date(now)))
-  return db().query(`SELECT c.*, n.model_name, n.fields_json ${review ? ', s.recall AS instant_recall' : ''}
+  const rows = db().query(`SELECT c.*, n.model_name, n.fields_json ${review ? ', s.recall AS instant_recall' : ''}
     FROM cards c JOIN notes n ON n.id=c.note_id ${scores}
-    WHERE (c.deck_name=? OR c.deck_name LIKE ?) AND ${clause}
-    ORDER BY ${order} c.due_at,c.id LIMIT ?`).all(...args) as (CardRow & {instant_recall?: number | null})[]
+    WHERE (c.deck_name=? OR instr(c.deck_name, ?)=1) AND ${clause}
+    ORDER BY c.due_at, c.id LIMIT ?`).all(...args) as (CardRow & {instant_recall?: number | null})[]
+  if (kind === 'new') return rows
+  return rows.map(row => {
+    const release = reviewRelease(row)
+    const shuffleKey = Number(Bun.hash(`${release}/${row.id}`) & 0xffffffffn)
+    return { row, release, shuffleKey }
+  }).sort((a, b) => {
+    const recallA = a.row.instant_recall ?? Infinity
+    const recallB = b.row.instant_recall ?? Infinity
+    if (recallA !== recallB) return recallA - recallB
+    return a.release - b.release || a.shuffleKey - b.shuffleKey || a.row.id - b.row.id
+  }).map(item => item.row)
 }
 
 const dayKey = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`
@@ -245,31 +262,39 @@ const dayKey = (date = new Date()) => `${date.getFullYear()}-${String(date.getMo
 function remainingLimits(deckName:string) {
   const settings = getOwnedSettings(deckName)
   const activity = db().query(`SELECT COALESCE(SUM(new_introduced),0) new_introduced,COALESCE(SUM(reviews_completed),0) reviews_completed
-    FROM daily_activity WHERE day=? AND (deck_name=? OR deck_name LIKE ?)`).get(dayKey(),deckName,`${deckName}::%`) as {new_introduced:number;reviews_completed:number}|null
+    FROM daily_activity WHERE day=? AND (deck_name=? OR instr(deck_name, ?)=1)`).get(dayKey(),deckName,`${deckName}::`) as {new_introduced:number;reviews_completed:number}|null
   return {
     newCards:Math.max(0,settings.newPerDay-(activity?.new_introduced ?? 0)),
     reviews:Math.max(0,settings.reviewsPerDay-(activity?.reviews_completed ?? 0)),
   }
 }
 
-function oneSiblingPerNote<T extends CardRow>(rows:T[], bury:boolean) {
-  if (!bury) return rows
-  const seen = new Set<number>()
-  return rows.filter((row) => seen.has(row.note_id) ? false : (seen.add(row.note_id),true))
+function availableReviews(deckName: string, config: StudyConfig, limit: number, ranked: boolean) {
+  const cards = [] as StudyCard[]
+  let reviews = 0
+  for (const row of [...dueRows(deckName, 'learning', -1), ...dueRows(deckName, 'review', limit ? -1 : 0, ranked)]) {
+    if (row.queue === 2 && reviews >= limit) break
+    const card = adaptCard(ankiCard(row), config)
+    if (!card) continue
+    cards.push({ ...card, leech: Boolean(row.leech) })
+    if (row.queue === 2) reviews++
+  }
+  return cards
 }
 
 export function getOwnedReviewSession(deckName: string, config: StudyConfig): SessionPayload {
   const settings = getOwnedSettings(deckName)
   const ranked = Boolean(settings.neuralReviewOrder && settings.rwkvAvailable)
   if (ranked) refreshReviewScores(DB_PATH)
-  const reviewLimit = remainingLimits(deckName).reviews
-  let reviews = 0
-  const rows = oneSiblingPerNote([
-    ...dueRows(deckName, 'learning', 10000),
-    ...dueRows(deckName, 'review', Math.max(reviewLimit*4,reviewLimit), ranked),
-  ],settings.burySiblings).filter((row) => row.queue!==2 || ++reviews<=reviewLimit)
-  const recall = new Map(rows.flatMap(row => row.instant_recall == null ? [] : [[row.id, row.instant_recall] as const]))
-  return { deckName, cards: buildStudyQueue(mapped(deckName, config, rows), recall) }
+  const cards = availableReviews(deckName, config, remainingLimits(deckName).reviews, ranked)
+  // Space siblings after ranking.
+  for (let i = 1; i < cards.length; i++) {
+    if (cards[i].noteId !== cards[i-1].noteId) continue
+    const next = cards.findIndex((card, index) => index > i && card.noteId !== cards[i-1].noteId)
+    if (next < 0) break
+    cards.splice(i, 0, cards.splice(next, 1)[0])
+  }
+  return { deckName, cards }
 }
 
 export function getOwnedLessonSession(deckName: string, config: StudyConfig): LessonPayload {
@@ -303,23 +328,22 @@ export function getOwnedDashboard(deckName: string, config: StudyConfig): Dashbo
   const cards = mapped(deckName, config)
   const now = new Date()
   const logs = db().query(`SELECT r.id FROM revlog r JOIN cards c ON c.id=r.card_id
-    WHERE (c.deck_name=? OR c.deck_name LIKE ?) AND r.ease>0 ORDER BY r.id`).all(deckName, `${deckName}::%`) as Array<{id:number}>
+    WHERE (c.deck_name=? OR instr(c.deck_name, ?)=1) AND r.ease>0 ORDER BY r.id`).all(deckName, `${deckName}::`) as Array<{id:number}>
   const streak = calculateStreak(logs.map((item) => item.id), now)
   const limits = remainingLimits(deckName)
   const settings = getOwnedSettings(deckName)
-  let reviewCount = 0
-  const due = oneSiblingPerNote([
-    ...dueRows(deckName,'learning',10000),
-    ...dueRows(deckName,'review',Math.max(limits.reviews*4,limits.reviews), Boolean(settings.neuralReviewOrder && settings.rwkvAvailable)),
-  ],settings.burySiblings).filter((row)=>row.queue!==2 || ++reviewCount<=limits.reviews)
-  const learningDue = due.filter((row)=>row.queue!==2)
-  const reviewDue = due.filter((row)=>row.queue===2)
+  const due = availableReviews(deckName, config, limits.reviews, Boolean(settings.neuralReviewOrder && settings.rwkvAvailable))
+  const learningDue = due.filter(card => card.queue !== 2)
+  const visible = new Set(cards.map(card => card.cardId))
   const spread = activeSpread(cards)
+  const upcoming = rowsForDeck(deckName, 'AND c.queue IN (1,2,3)').filter(row => visible.has(row.id))
   const forecast = Array.from({ length: 7 }, (_, offset) => {
-    const start = new Date(); start.setHours(0,0,0,0); start.setDate(start.getDate()+offset)
+    const start = new Date(now); start.setHours(0,0,0,0); start.setDate(start.getDate()+offset)
     const end = new Date(start); end.setDate(end.getDate()+1)
-    const ids = rowsForDeck(deckName, `AND c.queue>0 AND c.due_at>=? AND c.due_at<?
-      AND (c.buried_until IS NULL OR c.buried_until<=unixepoch()*1000)`, [start.getTime(), end.getTime()]).map((row) => row.id)
+    const ids = upcoming.filter(row => {
+      const availableAt = reviewRelease(row)
+      return availableAt >= start.getTime() && availableAt < end.getTime()
+    }).map(row => row.id)
     const date = `${start.getFullYear()}-${String(start.getMonth()+1).padStart(2,'0')}-${String(start.getDate()).padStart(2,'0')}`
     return { date, label: offset === 0 ? 'Today' : start.toLocaleDateString(undefined,{weekday:'short'}), count: ids.length, cardIds: ids }
   })
@@ -328,18 +352,21 @@ export function getOwnedDashboard(deckName: string, config: StudyConfig): Dashbo
   const yesterday = new Date(now); yesterday.setDate(yesterday.getDate()-1)
   const countDay = (key:string) => logs.filter((item) => dateKey(new Date(item.id)) === key).length
   const nextLessonSize = getOwnedLessonSession(deckName, config).items.length
-  const visible = new Set(cards.map(card => card.cardId))
   const tomorrow = new Date(now)
   tomorrow.setHours(24,0,0,0)
   const lessonGroups = new Map<number, number[]>()
-  for (const row of rowsForDeck(deckName, 'AND c.queue=0')) {
+  for (const row of rowsForDeck(deckName, 'AND c.queue=0 ORDER BY c.due_at,c.id')) {
     if (!visible.has(row.id)) continue
     const times = lessonGroups.get(row.note_id) ?? []
     times.push(row.buried_until ?? 0)
     lessonGroups.set(row.note_id, times)
   }
+  let lessonsAvailable = 0
+  let capacity = limits.newCards
   let nextLessonTime = Infinity
   for (const times of lessonGroups.values()) {
+    const ready = times.filter(time => time <= now.getTime()).length
+    if (ready && ready <= capacity) { lessonsAvailable++; capacity -= ready }
     const releases = [...new Set([tomorrow.getTime(), ...times])].filter(time => time > now.getTime())
     for (const time of releases) {
       const size = times.filter(release => release <= time).length
@@ -347,16 +374,15 @@ export function getOwnedDashboard(deckName: string, config: StudyConfig): Dashbo
       if (size && size <= limit && (!nextLessonSize || times.includes(time))) nextLessonTime = Math.min(nextLessonTime, time)
     }
   }
-  const upcoming = rowsForDeck(deckName, 'AND c.queue IN (1,2,3)').filter(row => visible.has(row.id))
   const nextTime = upcoming.reduce((earliest,row) => {
     if (row.queue === 2 && settings.reviewsPerDay === 0) return earliest
-    const available = Math.max(row.due_at, row.buried_until ?? 0,
+    const available = Math.max(reviewRelease(row),
       row.queue === 2 && !limits.reviews ? tomorrow.getTime() : 0)
     return available > now.getTime() ? Math.min(earliest, available) : earliest
   }, Infinity)
   return { deckName, nextLessonSize, nextLessonAt: Number.isFinite(nextLessonTime) ? new Date(nextLessonTime).toISOString() : null, firstLesson: !logs.length && nextLessonSize > 0 && !upcoming.length,
-    nextReviewAt: Number.isFinite(nextTime) ? new Date(nextTime).toISOString() : null, lessonsAvailable: Math.min(new Set(cards.filter((c)=>c.queue===0).map((c)=>c.noteId)).size, limits.newCards),
-    reviewsDue: reviewDue.length + learningDue.length, learning: learningDue.length,
+    nextReviewAt: Number.isFinite(nextTime) ? new Date(nextTime).toISOString() : null, lessonsAvailable,
+    reviewsDue: new Set(due.map(card => card.noteId)).size, learning: learningDue.length,
     completedToday: countDay(today), completedYesterday: countDay(dateKey(yesterday)),
     currentStreak: streak.current, bestStreak: streak.best, dueToday: forecast[0].count,
     forecast, activeSpread: spread.stages, spreadLegend: spread.legend, totalCards: cards.length, updatedAt: now.toISOString() }
@@ -380,7 +406,7 @@ export function answerOwnedCard(cardId: number, ease: 1 | 3, requestId?: string)
     }
   }
   const row = store.query(`SELECT c.*,n.model_name,n.fields_json FROM cards c JOIN notes n ON n.id=c.note_id WHERE c.id=?`).get(cardId) as CardRow|null
-  if (!row || row.queue < 0 || (row.queue !== 0 && row.due_at > Date.now()+1000)) return { saved:false, stale:true as const, cardId, ease }
+  if (!row || row.queue < 0 || (row.queue !== 0 && reviewRelease(row) > Date.now())) return { saved:false, stale:true as const, cardId, ease }
   const config = getOwnedSettings(row.deck_name)
   const scheduler = fsrs({ request_retention: config.desiredRetention, maximum_interval: config.maximumInterval,
     learning_steps: config.learningSteps, relearning_steps: config.relearningSteps,
@@ -397,7 +423,7 @@ export function answerOwnedCard(cardId: number, ease: 1 | 3, requestId?: string)
       next.card.stability, next.card.difficulty, next.card.scheduled_days, next.card.learning_steps, now.getTime(), leech, cardId)
     if (config.burySiblings) {
       const tomorrow = new Date(now); tomorrow.setHours(0,0,0,0); tomorrow.setDate(tomorrow.getDate()+1)
-      store.query('UPDATE cards SET buried_until=? WHERE note_id=? AND id<>? AND queue>=0').run(tomorrow.getTime(),row.note_id,cardId)
+      store.query('UPDATE cards SET buried_until=? WHERE note_id=? AND id<>? AND queue=0').run(tomorrow.getTime(),row.note_id,cardId)
     }
     // Use the same revlog kinds as imported Anki reviews.
     const reviewKind = row.type === 2 ? 1 : row.type === 3 ? 2 : 0

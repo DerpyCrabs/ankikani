@@ -10,7 +10,7 @@ import type { DeckConfig, DeckProfile, DeckSummary } from './lib/domain'
 import { ConnectionScreen, DeckLoading, EmptyDeck, Header } from './components/AppShell'
 import { Dashboard } from './components/Dashboard'
 import { DeckSetup } from './components/DeckSetup'
-import { LessonSession, ReviewSession } from './components/StudySessions'
+import { LessonSession, remainingSavedReviews, ReviewSession } from './components/StudySessions'
 import { SchedulingSetup } from './components/SchedulingSetup'
 
 type View = 'dashboard' | 'mapping' | 'settings' | 'lesson' | 'review'
@@ -237,6 +237,7 @@ export default component({ init: initialState }, (owner) => {
       if (screen === 'review') return <ReviewSession {...session} />
       return observe(querySource(cache, dashboardData, args), (result) => (
         <Dashboard
+          remainingSavedReviews={remainingSavedReviews(storageId)}
           cache={cache}
           data={available(result)}
           loading={!available(result) && !resourceError(result)}
