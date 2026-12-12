@@ -12,30 +12,36 @@
     "import": "bun server/package-import.ts",
     "test": "bun --bun vitest run",
     "test:watch": "bun --bun vitest",
-    "check": "tsc -b"
+    "check": "tsrs -b && bun run lint",
+    "prepare": "effect-tsgo patch --no-typescript --oxlint --tsrs",
+    "lint": "oxlint src server tests scripts vite.config.ts vitest.config.ts"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.17.0",
-    "@effectweb/base-ui": "^0.16.1",
-    "@effectweb/lucide": "^0.16.1",
-    "@effectweb/query": "^0.16.1",
-    "ankipack": "^0.3.1",
-    "effect": "^4.1.5",
-    "effectweb": "^0.16.1",
+    "@effectweb/base-ui": "^0.17.0",
+    "@effectweb/lucide": "^0.17.0",
+    "@effectweb/query": "^0.17.0",
+    "ankipack": "^0.3.2",
+    "effect": "^4.2.1",
+    "effectweb": "^0.17.0",
     "sql.js": "^1.17.0",
-    "ts-fsrs": "^6.0.0"
+    "ts-fsrs": "^6.0.1"
   },
   "devDependencies": {
-    "@effectweb/compiler": "^0.16.1",
+    "@effect/tsgo": "0.77.1",
+    "@effectweb/compiler": "^0.17.0",
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/dom": "^10.4.2",
     "@types/bun": "^1.4.5",
-    "@types/node": "^26.6.6",
-    "@types/sql.js": "^1.16.0",
-    "jsdom": "^31.0.1",
+    "@types/node": "^26.6.12",
+    "@types/sql.js": "^1.16.1",
+    "jsdom": "31.0.1",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
     "tailwindcss": "^4.3.5",
+    "tsrs": "7.1.0-rc.3",
     "typescript": "~7.0.2",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   }
 }

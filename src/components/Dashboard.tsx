@@ -419,7 +419,6 @@ const DashboardSkeleton = view<{ error: string | undefined; retry: () => void }>
           'lg:col-span-7',
           'lg:col-span-12',
         ],
-        (_span, index) => index,
         (span) => (
           <div class={`h-64 rounded-[24px] bg-black/6 ${span}`} />
         ),

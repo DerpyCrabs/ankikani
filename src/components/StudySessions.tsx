@@ -7,10 +7,10 @@ import {
   available,
   component,
   domBinding,
-  domMount,
   list,
   observe,
   resourceError,
+  sequence,
   view,
   type JSX,
 } from 'effectweb'
@@ -117,6 +117,17 @@ function initialLesson(props: SessionProps) {
   }
 }
 
+function finishEmpty(_element: HTMLElement, read: () => { storageId: string; complete: () => void }) {
+  let active = true
+  queueMicrotask(() => {
+    if (!active) return
+    const { storageId, complete } = read()
+    localStorage.removeItem(sessionStorageKey(storageId, 'lesson'))
+    complete()
+  })
+  return () => { active = false }
+}
+
 export const LessonSession = component(
   { init: initialLesson, identity: (props) => props.storageId },
   (owner) => {
@@ -144,14 +155,7 @@ export const LessonSession = component(
         }
         if (!lesson.items.length) {
           return (
-            <section
-              use={domMount(() => {
-                localStorage.removeItem(sessionStorageKey(props.storageId, 'lesson'))
-                queueMicrotask(() => {
-                  if (!owner.disposed) complete()
-                })
-              })}
-            >
+            <section use={domBinding({ storageId: props.storageId, complete }, finishEmpty)}>
               <SessionEmpty
                 title="No lessons available"
                 copy="No more lesson items fit within the current new-card limit."
@@ -191,10 +195,10 @@ export function remainingSavedReviews(storageId: string) {
 }
 
 export const ReviewSession = component(
-  { init: (_props: SessionProps) => ({}), identity: props => props.storageId },
+  { init: (props: SessionProps) => ({ savedReviews: remainingSavedReviews(props.storageId) }), identity: props => props.storageId },
   owner => {
     const cache = owner.own(queryCache({ unused: 'cancel' }))
-    return view(({ props }) => {
+    return view(({ props, savedReviews }) => {
       const args = { deck: props.deckName, config: props.configuration }
       return observe(querySource(cache, reviewQueue, args), (result) => {
         const session = available(result)
@@ -207,7 +211,7 @@ export const ReviewSession = component(
               retry={() => cache.invalidateQuery(reviewQueue, args)}
             />
           )
-        if (!session.cards.length && !remainingSavedReviews(props.storageId))
+        if (!session.cards.length && !savedReviews)
           return (
             <SessionEmpty
               title="Reviews cleared"
@@ -354,7 +358,7 @@ const chessPieces: Record<string, string> = {
 const ExerciseContext = view<{ card?: StudyCard }>(({ card }) => (
   <div class="mb-4 space-y-3">
     <p class="font-semibold">{card?.exerciseInstruction}</p>
-    {list(card?.exerciseChoices ?? [], (_group, index) => index, group => (
+    {list(sequence(card?.exerciseChoices ?? []), group => (
       <ul class="flex flex-wrap gap-2">
         {list(group, choice => <li class="rounded-lg border border-black/15 px-2 py-1 text-sm">{choice}</li>)}
       </ul>
@@ -364,7 +368,7 @@ const ExerciseContext = view<{ card?: StudyCard }>(({ card }) => (
 
 function exampleWithHeadword(example: string, prompt: string) {
   const word = prompt.split(',')[0].replace(/^(der|die|das) /iu, '').trim().toLowerCase()
-  return example.split(/(\p{L}+)/u).map(token =>
+  return list(example.split(/(\p{L}+)/u), token =>
     token.toLowerCase() === word ? <strong>{token}</strong> : token)
 }
 
